@@ -6,7 +6,6 @@ import {
   CalendarCheck2,
   CalendarDays,
   CalendarRange,
-  CheckCircle2,
   FolderKanban,
   Bot,
   GitBranch,
@@ -36,11 +35,10 @@ const LABOR_ADMIN: NavItem[] = [
 ];
 
 const WORK: NavItem[] = [
+  { href: "/admin/work/schedule", label: "スケジュール", icon: CalendarRange },
   { href: "/admin/work/plan", label: "計画・実績", icon: Timer },
-  { href: "/admin/work", label: "今日", icon: CheckCircle2, exact: true },
   { href: "/admin/work/routines", label: "ルーティン", icon: Repeat },
   { href: "/admin/work/projects", label: "プロジェクト・タスク", icon: FolderKanban },
-  { href: "/admin/work/schedule", label: "スケジュール", icon: CalendarRange },
   { href: "/admin/work/github", label: "GitHub 連携", icon: GitBranch },
   { href: "/admin/work/ai", label: "AI 連携", icon: Bot },
 ];

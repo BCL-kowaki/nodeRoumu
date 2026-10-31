@@ -1,18 +1,17 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Card from "@/components/Card";
 import Badge from "@/components/Badge";
 import { api, type Plan } from "@/components/work/types";
 import { dayOfWeek } from "@/lib/attendance-status";
-import { addDays, todayJst } from "@/lib/date-jst";
-import { formatMinutes } from "@/lib/work/labels";
-import { WEEKDAY_NAMES } from "@/lib/work/recurrence";
-import { planEventEnd } from "@/lib/work/gcal";
-import { monthGrid, monthRange, shiftMonth } from "@/lib/work/day-breakdown";
+import { todayJst } from "@/lib/date-jst";
+import { monthGrid } from "@/lib/work/day-breakdown";
+import { buildDayItems, shiftCursor, viewDays, viewLabel, viewRange, type ScheduleItem, type Span } from "@/lib/work/schedule-view";
 import PageTitle from "@/components/PageTitle";
 import ImportCalendars from "@/components/work/ImportCalendars";
+import ScheduleTimeGrid from "@/components/work/ScheduleTimeGrid";
 
 type GStatus = {
   configured: boolean;
@@ -35,23 +34,24 @@ const ERRORS: Record<string, string> = {
   failed: "Google との接続に失敗しました。もう一度お試しください",
 };
 
-const mondayOf = (d: string) => addDays(d, -((dayOfWeek(d) + 6) % 7));
-const md = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
-
-// 表示の切り替え（週／月）は、この端末に覚えておく
+// 表示の切り替え（月／週／日）は、この端末に覚えておく
 const SPAN_KEY = "node-portal:schedule-span";
-type Span = "week" | "month";
-
-type Item = { key: string; kind: "google" | "plan"; sort: string; time: string; title: string; calendar?: string };
+const SPANS: { v: Span; label: string }[] = [
+  { v: "month", label: "月" },
+  { v: "week", label: "週" },
+  { v: "day", label: "日" },
+];
+const SPAN_UNIT: Record<Span, string> = { month: "月", week: "週", day: "日" };
 
 function SchedulePage() {
   const sp = useSearchParams();
-  // 表示の基準日（週はその日を含む月曜〜日曜、月はその日を含む月）
+  // 表示の基準日（日はその日、週はその日を含む月曜〜日曜、月はその日を含む月）
   const [cursor, setCursor] = useState(() => todayJst());
   const [span, setSpan] = useState<Span>("week");
   useEffect(() => {
     try {
-      if (localStorage.getItem(SPAN_KEY) === "month") setSpan("month");
+      const saved = localStorage.getItem(SPAN_KEY);
+      if (saved === "month" || saved === "day") setSpan(saved);
     } catch {
       // 保存できない環境では週で始める
     }
@@ -64,37 +64,55 @@ function SchedulePage() {
       // 覚えられなくても切り替え自体はできる
     }
   };
-  const isMonth = span === "month";
-  const weekStart = isMonth ? monthRange(cursor).from : mondayOf(cursor);
-  const weekEnd = isMonth ? monthRange(cursor).to : addDays(weekStart, 6);
+  const { from, to } = viewRange(span, cursor);
   const [gs, setGs] = useState<GStatus | null>(null);
   const [events, setEvents] = useState<DayEvent[]>([]);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [loading, setLoading] = useState(true);
+  const [fetching, setFetching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(sp.get("gcal_error") ? ERRORS[sp.get("gcal_error")!] ?? ERRORS.failed : null);
   const [message, setMessage] = useState<string | null>(sp.get("gcal_connected") ? "Google カレンダーに接続しました" : null);
 
+  // 表示を素早く切り替えたときに、古い期間の結果で上書きしないよう、最後の読み込みだけを反映する
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    const current = () => seq === loadSeq.current;
+    setFetching(true);
+    const q = `from=${from}&to=${to}`;
     try {
-      const status = await api<GStatus>("/api/work/google/status");
-      setGs(status);
-      const q = `from=${weekStart}&to=${weekEnd}`;
-      setPlans(await api<Plan[]>(`/api/work/plans?${q}`));
-      if (status.connected && status.status === "active") {
-        try {
-          setEvents(await api<DayEvent[]>(`/api/work/google/events?${q}`));
-        } catch (e) {
-          setEvents([]);
-          setError((e as Error).message);
-        }
-      } else setEvents([]);
+      // 計画は Google の応答を待たずに出す
+      await Promise.all([
+        api<Plan[]>(`/api/work/plans?${q}`).then((p) => {
+          if (current()) setPlans(p);
+        }),
+        (async () => {
+          const status = await api<GStatus>("/api/work/google/status");
+          if (!current()) return;
+          setGs(status);
+          if (status.connected && status.status === "active") {
+            try {
+              const next = await api<DayEvent[]>(`/api/work/google/events?${q}`);
+              if (current()) setEvents(next);
+            } catch (e) {
+              if (current()) {
+                setEvents([]);
+                setError((e as Error).message);
+              }
+            }
+          } else setEvents([]);
+        })(),
+      ]);
     } catch (e) {
-      setError((e as Error).message);
+      if (current()) setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (current()) {
+        setLoading(false);
+        setFetching(false);
+      }
     }
-  }, [weekStart, weekEnd]);
+  }, [from, to]);
 
   useEffect(() => {
     load();
@@ -107,7 +125,7 @@ function SchedulePage() {
     try {
       const r = await api<{ exported: number; skippedNoTime: number; failed: number }>("/api/work/google/export", {
         method: "POST",
-        body: JSON.stringify({ from: weekStart, to: weekEnd }),
+        body: JSON.stringify({ from, to }),
       });
       setMessage(
         `カレンダーに書き出しました：${r.exported} 件` +
@@ -138,32 +156,14 @@ function SchedulePage() {
 
   if (loading) return <div className="text-center text-app-sub py-10">読み込み中...</div>;
 
-  const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
-  // その日の Google の予定と計画を1つにして、時刻順に並べる（終日・時刻なしは先頭）
-  const itemsFor = (d: string): Item[] =>
-    [
-      ...events
-        .filter((e) => e.date === d)
-        .map((e, i) => ({
-          key: `g-${e.id}-${i}`,
-          kind: "google" as const,
-          sort: e.allDay ? "" : e.startTime ?? "",
-          time: e.allDay ? "終日" : `${e.startTime}〜${e.endTime}`,
-          title: e.title,
-          calendar: e.calendar,
-        })),
-      ...plans
-        .filter((p) => p.date.slice(0, 10) === d)
-        .map((p) => ({
-          key: `p-${p.id}`,
-          kind: "plan" as const,
-          sort: p.startTime ?? "",
-          time: p.startTime ? `${p.startTime}〜${planEventEnd(d, p.startTime, p.plannedMinutes).time}` : formatMinutes(p.plannedMinutes),
-          title: p.title,
-        })),
-    ].sort((x, y) => x.sort.localeCompare(y.sort));
+  const itemsFor = (d: string): ScheduleItem[] => buildDayItems(d, events, plans);
   const today = todayJst();
   const active = gs?.connected && gs.status === "active";
+  const unit = SPAN_UNIT[span];
+  const openDay = (d: string) => {
+    setCursor(d);
+    changeSpan("day");
+  };
 
   return (
     <div className="flex flex-col gap-3">
@@ -214,94 +214,82 @@ function SchedulePage() {
       {message && <div className="text-sm text-primary-dark bg-primary-light rounded p-3">{message}</div>}
       {error && <div className="text-sm text-danger bg-danger-light rounded p-3">{error}</div>}
 
-      {/* 期間（週・月）の切り替えと書き出し */}
-      <div className="flex items-center justify-between gap-2">
+      {/* 期間の移動と、月／週／日の切り替え */}
+      <div className="flex flex-wrap items-center gap-2">
         <button
-          onClick={() => setCursor(isMonth ? shiftMonth(cursor, -1) : addDays(weekStart, -7))}
-          className="px-2 py-1 text-xs text-primary bg-transparent border-none cursor-pointer"
-          aria-label={isMonth ? "前の月" : "前の週"}
+          type="button"
+          onClick={() => setCursor(todayJst())}
+          className="px-3 py-1 rounded border border-app-border text-xs text-app-text bg-white cursor-pointer hover:bg-app-bg"
         >
-          ← {isMonth ? "前の月" : "前の週"}
+          今日
         </button>
-        <div className="flex items-center gap-2">
-          <div className="text-xs font-bold">{isMonth ? `${cursor.slice(0, 4)}年${Number(cursor.slice(5, 7))}月` : `${md(weekStart)}〜${md(weekEnd)}`}</div>
-          <div className="flex rounded-lg bg-app-bg p-0.5" role="group" aria-label="表示の期間">
-            {(
-              [
-                { v: "week", label: "週" },
-                { v: "month", label: "月" },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.v}
-                type="button"
-                onClick={() => changeSpan(t.v)}
-                aria-pressed={span === t.v}
-                className={`px-2.5 py-0.5 rounded-md text-xs border-none cursor-pointer ${span === t.v ? "bg-white font-bold text-app-text shadow-sm" : "bg-transparent text-app-sub"}`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-center">
+          <button
+            type="button"
+            onClick={() => setCursor(shiftCursor(span, cursor, -1))}
+            className="px-2 py-1 text-sm text-primary bg-transparent border-none cursor-pointer"
+            aria-label={`前の${unit}`}
+          >
+            ←
+          </button>
+          <button
+            type="button"
+            onClick={() => setCursor(shiftCursor(span, cursor, 1))}
+            className="px-2 py-1 text-sm text-primary bg-transparent border-none cursor-pointer"
+            aria-label={`次の${unit}`}
+          >
+            →
+          </button>
         </div>
-        <button
-          onClick={() => setCursor(isMonth ? shiftMonth(cursor, 1) : addDays(weekStart, 7))}
-          className="px-2 py-1 text-xs text-primary bg-transparent border-none cursor-pointer"
-          aria-label={isMonth ? "次の月" : "次の週"}
-        >
-          {isMonth ? "次の月" : "次の週"} →
-        </button>
+        <div className="text-sm font-bold text-app-text">{viewLabel(span, cursor)}</div>
+        {fetching && <div className="text-[11px] text-app-sub">読み込み中…</div>}
+        <div className="ml-auto flex rounded-lg bg-app-bg p-0.5" role="tablist" aria-label="表示の期間">
+          {SPANS.map((t) => (
+            <button
+              key={t.v}
+              type="button"
+              role="tab"
+              onClick={() => changeSpan(t.v)}
+              aria-selected={span === t.v}
+              className={`px-4 py-1 rounded-md text-xs border-none cursor-pointer ${span === t.v ? "bg-white font-bold text-app-text shadow-sm" : "bg-transparent text-app-sub"}`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
       </div>
+
+      {span === "month" ? (
+        <MonthSchedule month={cursor} today={today} itemsFor={itemsFor} onOpenDay={openDay} />
+      ) : (
+        <ScheduleTimeGrid days={viewDays(span, cursor)} itemsFor={itemsFor} onOpenDay={span === "week" ? openDay : undefined} />
+      )}
+
+      <div className="flex flex-wrap items-center gap-3 text-[10px] text-app-sub">
+        <span className="flex items-center gap-1">
+          <span className="w-2.5 h-2.5 rounded-sm bg-primary-light border border-app-border" aria-hidden /> Google の予定
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="w-2.5 h-2.5 rounded-sm bg-accent-light border border-accent/40" aria-hidden /> 計画
+        </span>
+        {span !== "day" && <span>日付を押すと、その日の表示を開きます</span>}
+      </div>
+
       {active && (
         <button
           onClick={exportPlans}
           disabled={busy}
           className="py-2.5 rounded border border-primary text-primary text-sm font-bold bg-white cursor-pointer disabled:opacity-50"
         >
-          {busy ? "書き出し中…" : isMonth ? "この月の計画をカレンダーに書き出す" : "この週の計画をカレンダーに書き出す"}
+          {busy ? "書き出し中…" : `この${unit}の計画をカレンダーに書き出す`}
         </button>
-      )}
-
-      {isMonth ? (
-        <MonthSchedule
-          month={cursor}
-          today={today}
-          itemsFor={itemsFor}
-          onOpenDay={(d) => {
-            setCursor(d);
-            changeSpan("week");
-          }}
-        />
-      ) : (
-        /* 日ごとの一覧（Google の予定と、アプリの計画） */
-        days.map((d) => {
-          const items = itemsFor(d);
-          return (
-            <Card key={d} className={`!p-3 ${d === today ? "!border-primary" : ""}`}>
-              <div className={`text-sm font-bold mb-1 ${d === today ? "text-primary" : "text-app-text"}`}>
-                {md(d)}（{WEEKDAY_NAMES[dayOfWeek(d)]}）
-              </div>
-              {items.length === 0 ? (
-                <div className="text-[11px] text-app-sub">予定なし</div>
-              ) : (
-                items.map((it) => (
-                  <div key={it.key} className="flex items-center gap-2 py-1.5 border-b border-app-border last:border-b-0">
-                    <div className="text-[11px] text-app-sub w-[84px] shrink-0 tabular-nums">{it.time}</div>
-                    <div className="flex-1 min-w-0 text-sm text-app-text truncate">{it.title}</div>
-                    {it.kind === "google" ? <Badge type="default">{it.calendar ?? "Google"}</Badge> : <Badge type="success">計画</Badge>}
-                  </div>
-                ))
-              )}
-            </Card>
-          );
-        })
       )}
       {active && <div className="text-[10px] text-app-sub">書き出した計画は、専用カレンダー「業務計画」に入ります。開始時刻のない計画は書き出されません。</div>}
     </div>
   );
 }
 
-// 月のカレンダー（月曜はじまり）。各日に Google の予定と計画を時刻順に出す（パソコンは3件まで、スマホは件数だけ）。押すとその週の表示へ
+// 月のカレンダー（月曜はじまり）。各日に Google の予定と計画を時刻順に出す（パソコンは3件まで、スマホは件数だけ）。押すとその日の表示へ
 function MonthSchedule({
   month,
   today,
@@ -310,7 +298,7 @@ function MonthSchedule({
 }: {
   month: string;
   today: string;
-  itemsFor: (d: string) => Item[];
+  itemsFor: (d: string) => ScheduleItem[];
   onOpenDay: (d: string) => void;
 }) {
   const SHOW = 3;
@@ -337,7 +325,7 @@ function MonthSchedule({
                 key={d}
                 type="button"
                 onClick={() => onOpenDay(d)}
-                aria-label={`${Number(d.slice(5, 7))}月${Number(d.slice(8, 10))}日 予定${google}件 計画${planCount}件。押すとこの週を表示`}
+                aria-label={`${Number(d.slice(5, 7))}月${Number(d.slice(8, 10))}日 予定${google}件 計画${planCount}件。押すとこの日を表示`}
                 className={`min-h-[64px] sm:min-h-[110px] p-1 sm:p-1.5 flex flex-col gap-0.5 text-left border-0 border-b border-r border-app-border bg-white cursor-pointer hover:bg-app-bg min-w-0 ${
                   d === today ? "ring-2 ring-inset ring-primary" : ""
                 }`}
@@ -356,9 +344,9 @@ function MonthSchedule({
                     <span
                       key={it.key}
                       title={`${it.time} ${it.title}${it.calendar ? `［${it.calendar}］` : ""}`}
-                      className={`block truncate rounded px-1 text-[10px] leading-snug ${it.kind === "plan" ? "bg-accent-light text-accent-dark" : "bg-app-bg text-app-text"}`}
+                      className={`block truncate rounded px-1 text-[10px] leading-snug ${it.kind === "plan" ? "bg-accent-light text-accent-dark" : "bg-primary-light text-primary-dark"}`}
                     >
-                      {it.time === "終日" ? "" : `${it.time.slice(0, 5)} `}
+                      {it.start === null ? "" : `${it.time.slice(0, 5)} `}
                       {it.title}
                     </span>
                   ))}
@@ -367,15 +355,6 @@ function MonthSchedule({
               </button>
             );
           })}
-      </div>
-      <div className="px-3 py-2 border-t border-app-border flex flex-wrap items-center gap-3 text-[10px] text-app-sub">
-        <span className="flex items-center gap-1">
-          <span className="w-2.5 h-2.5 rounded-sm bg-app-bg border border-app-border" aria-hidden /> Google の予定
-        </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2.5 h-2.5 rounded-sm bg-accent-light border border-accent/40" aria-hidden /> 計画
-        </span>
-        <span>日付を押すと、その週の詳しい表示を開きます</span>
       </div>
     </Card>
   );
