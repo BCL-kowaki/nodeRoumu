@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { breakdownByClient, compareByClient, minutesByDayClient, monthGrid, monthRange, shiftMonth, sumDaySummaries, weekRange } from "./day-breakdown";
+import { breakdownByClient, compareByClient, dailyDetail, minutesByDayClient, monthGrid, monthRange, shiftMonth, sumDaySummaries, weekRange } from "./day-breakdown";
 
 describe("breakdownByClient（1日の計画・実績の内訳）", () => {
   it("クライアントごとに合計し、時間の長い順に並べる。クライアントなしは最後", () => {
@@ -150,5 +150,44 @@ describe("minutesByDayClient（日ごと・クライアントごとの分数）"
       { clientId: "b", minutes: 60 },
     ]);
     expect(m.get("2026-10-02")).toEqual([{ clientId: null, minutes: 15 }]);
+  });
+});
+
+describe("dailyDetail（項目を押したときの、いつ・どれだけの明細）", () => {
+  it("日付ごとにまとめて古い順に並べ、その日の中は始めた時刻の順にする", () => {
+    const r = dailyDetail([
+      { date: "2026-12-03", minutes: 60, start: "13:00", end: "14:00" },
+      { date: "2026-12-01", minutes: 30, start: "10:00", end: "10:30" },
+      { date: "2026-12-03", minutes: 90, start: "09:00", end: "10:30" },
+    ]);
+    expect(r).toEqual([
+      { date: "2026-12-01", minutes: 30, spans: [{ start: "10:00", end: "10:30", minutes: 30 }] },
+      {
+        date: "2026-12-03",
+        minutes: 150,
+        spans: [
+          { start: "09:00", end: "10:30", minutes: 90 },
+          { start: "13:00", end: "14:00", minutes: 60 },
+        ],
+      },
+    ]);
+  });
+
+  it("時刻の無い記録（手入力の分数だけ）は、その日の最後に時刻なしで並べ、0分は出さない", () => {
+    const r = dailyDetail([
+      { date: "2026-12-02", minutes: 45, start: null, end: null },
+      { date: "2026-12-02", minutes: 20, start: "08:00", end: "08:20" },
+      { date: "2026-12-02", minutes: 0, start: "09:00", end: null },
+    ]);
+    expect(r).toEqual([
+      {
+        date: "2026-12-02",
+        minutes: 65,
+        spans: [
+          { start: "08:00", end: "08:20", minutes: 20 },
+          { start: null, end: null, minutes: 45 },
+        ],
+      },
+    ]);
   });
 });

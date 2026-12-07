@@ -117,3 +117,23 @@ export function minutesByDayClient(
     [...byDay].map(([date, m]) => [date, [...m].map(([clientId, minutes]) => ({ clientId, minutes })).sort((a, b) => b.minutes - a.minutes)])
   );
 }
+
+export type DetailRow = { date: string; minutes: number; start: string | null; end: string | null };
+export type DetailSpan = { start: string | null; end: string | null; minutes: number };
+export type DetailDay = { date: string; minutes: number; spans: DetailSpan[] };
+
+// 一覧の項目を押したときの明細（いつ・どれだけ）。日付の古い順、その日の中は始めた時刻の順。
+// 時刻の無い記録（分数だけの手入力）はその日の最後。0分は除く
+export function dailyDetail(rows: DetailRow[]): DetailDay[] {
+  const byDate = new Map<string, DetailDay>();
+  for (const r of rows) {
+    if (r.minutes <= 0) continue;
+    const d = byDate.get(r.date) ?? { date: r.date, minutes: 0, spans: [] };
+    d.minutes += r.minutes;
+    d.spans.push({ start: r.start, end: r.end, minutes: r.minutes });
+    byDate.set(r.date, d);
+  }
+  const list = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  for (const d of list) d.spans.sort((a, b) => (a.start === null ? 1 : b.start === null ? -1 : a.start.localeCompare(b.start)));
+  return list;
+}

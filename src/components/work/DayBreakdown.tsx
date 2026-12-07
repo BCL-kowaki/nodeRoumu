@@ -1,12 +1,26 @@
 "use client";
 
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import Card from "@/components/Card";
 import { assignClientColors, clientIdFor } from "@/lib/work/client-colors";
-import { breakdownByClient, compareByClient, minutesByDayClient, monthGrid, type BreakdownGroup, type BreakdownRow, type ClientDiff } from "@/lib/work/day-breakdown";
+import {
+  breakdownByClient,
+  compareByClient,
+  dailyDetail,
+  minutesByDayClient,
+  monthGrid,
+  type BreakdownGroup,
+  type BreakdownItem,
+  type BreakdownRow,
+  type ClientDiff,
+  type DetailDay,
+  type DetailRow,
+} from "@/lib/work/day-breakdown";
 import { toJstDateStr, todayJst } from "@/lib/date-jst";
 import { formatMinutes } from "@/lib/work/labels";
 import { entryMinutes } from "@/lib/work/time";
+import { toJstTime } from "@/lib/work/entry-time";
+import { timeToMinutes } from "@/lib/work/timeline";
 import { dayOfWeek } from "@/lib/attendance-status";
 import { WEEKDAY_NAMES } from "@/lib/work/recurrence";
 import ClientTasks from "./ClientTasks";
@@ -19,6 +33,20 @@ const fmt = (m: number) => (m === 0 ? "0分" : formatMinutes(m));
 const percent = (part: number, total: number) => (total > 0 ? Math.round((part / total) * 100) : 0);
 // 差（実績−計画）の表示。プラスは計画より多くかかった
 const fmtDiff = (m: number) => (m === 0 ? "±0" : `${m > 0 ? "+" : "−"}${formatMinutes(Math.abs(m))}`);
+// 分 → HH:MM（計画の終わりの時刻を出すため。24時を超えたらそのまま 25:00 のように出す）
+const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const itemKey = (clientId: string | null, it: { projectId: string | null; title: string }) => `${clientId ?? ""}|${it.projectId ?? ""}|${it.title}`;
+
+// 項目ごとの明細（いつ・どれだけ）を引けるようにする。クライアントの扱いは breakdownByClient と同じ（一覧に無いものは「なし」）
+function detailIndex(rows: (BreakdownRow & DetailRow)[], clientOrder: string[]): (clientId: string | null, it: BreakdownItem) => DetailDay[] {
+  const known = new Set(clientOrder);
+  const map = new Map<string, DetailRow[]>();
+  for (const r of rows) {
+    const k = itemKey(r.clientId && known.has(r.clientId) ? r.clientId : null, r);
+    map.set(k, [...(map.get(k) ?? []), r]);
+  }
+  return (clientId, it) => dailyDetail(map.get(itemKey(clientId, it)) ?? []);
+}
 
 // 1日・1週の計画・実績の一覧（何をどれだけ計画したか／実績として何に何時間使ったか）。クライアントごとにまとめる
 export default function DayBreakdown({
@@ -67,18 +95,30 @@ export default function DayBreakdown({
   const projectId = (x: { projectId: string | null; task?: { projectId?: string | null } | null; plan?: { projectId?: string | null } | null }) =>
     x.projectId ?? x.task?.projectId ?? x.plan?.projectId ?? null;
 
-  const planned = breakdownByClient(
-    plans.map(
-      (p): BreakdownRow => ({ title: p.title, minutes: p.plannedMinutes, clientId: clientIdFor(p, projects, routines), projectId: projectId(p) })
-    ),
-    order
+  const planRows = plans.map(
+    (p): BreakdownRow & DetailRow => ({
+      title: p.title,
+      minutes: p.plannedMinutes,
+      clientId: clientIdFor(p, projects, routines),
+      projectId: projectId(p),
+      date: p.date.slice(0, 10),
+      start: p.startTime,
+      end: p.startTime ? hhmm(timeToMinutes(p.startTime) + p.plannedMinutes) : null,
+    })
   );
-  const actual = breakdownByClient(
-    entries.map(
-      (e): BreakdownRow => ({ title: entryTitle(e), minutes: entryMinutes(e, now), clientId: clientIdFor(e, projects, routines), projectId: projectId(e) })
-    ),
-    order
+  const actualRows = entries.map(
+    (e): BreakdownRow & DetailRow => ({
+      title: entryTitle(e),
+      minutes: entryMinutes(e, now),
+      clientId: clientIdFor(e, projects, routines),
+      projectId: projectId(e),
+      date: e.date.slice(0, 10),
+      start: e.startedAt ? toJstTime(e.startedAt) : null,
+      end: e.endedAt ? toJstTime(e.endedAt) : null,
+    })
   );
+  const planned = breakdownByClient(planRows, order);
+  const actual = breakdownByClient(actualRows, order);
 
   const props = { clients, projects, colors };
   const diffs = compareByClient(planned.groups, actual.groups, order);
@@ -155,12 +195,18 @@ export default function DayBreakdown({
         days && days.length > 0 && <ByDay days={days} onOpenDay={onOpenDay} />
       )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
-        <Section kind="plan" title="計画" caption="何をどれだけ計画したか" data={planned} empty={days ? "この期間の計画はまだありません" : "この日の計画はまだありません"} {...props} />
+        <Section
+          kind="plan"
+          title="計画"
+          caption="何をどれだけ計画したか"
+          data={planned}
+          detailOf={detailIndex(planRows, order)} empty={days ? "この期間の計画はまだありません" : "この日の計画はまだありません"} {...props} />
         <Section
           kind="actual"
           title="実績"
           caption={withNotes ? "何に何時間使ったか・引き継ぎメモ" : "実際に何に何時間使ったか"}
           data={actual}
+          detailOf={detailIndex(actualRows, order)}
           empty={days ? "この期間の実績はまだありません" : "この日の実績はまだありません"}
           renderNote={renderNote}
           extraClients={extraClients}
@@ -411,6 +457,7 @@ function Section({
   colors,
   renderNote,
   extraClients = [],
+  detailOf,
 }: {
   kind: "plan" | "actual";
   title: string;
@@ -423,7 +470,17 @@ function Section({
   // クライアントごとのメモ欄（実績の一覧だけ）。extraClients は実績は無いがメモ欄を出すクライアント
   renderNote?: (clientId: string) => ReactNode;
   extraClients?: string[];
+  // 項目を押したときに出す明細（いつ・どれだけ）
+  detailOf: (clientId: string | null, it: BreakdownItem) => DetailDay[];
 }) {
+  const [opened, setOpened] = useState<Set<string>>(new Set());
+  const toggle = (k: string) =>
+    setOpened((prev) => {
+      const next = new Set(prev);
+      if (next.has(k)) next.delete(k);
+      else next.add(k);
+      return next;
+    });
   const clientName = (id: string) => clients.find((c) => c.id === id)?.name ?? "（クライアント）";
   return (
     <Card className="!p-0 overflow-hidden">
@@ -458,16 +515,28 @@ function Section({
                 <ul className="list-none m-0 mt-2 p-0 flex flex-col gap-2 pl-[18px]">
                   {g.items.map((it) => {
                     const project = it.projectId ? projects.find((p) => p.id === it.projectId)?.name : undefined;
+                    const k = itemKey(g.clientId, it);
+                    const isOpen = opened.has(k);
                     return (
                       <li key={`${it.projectId ?? ""}:${it.title}`}>
-                        <div className="flex items-baseline gap-2">
-                          <span className="flex-1 min-w-0 truncate text-[13px] text-app-text" title={it.title}>
-                            {it.title}
-                            {it.count > 1 && <span className="ml-1 text-[11px] text-app-sub">×{it.count}</span>}
-                          </span>
-                          <span className="text-[12px] text-app-text tabular-nums w-[72px] text-right shrink-0">{fmt(it.minutes)}</span>
-                        </div>
-                        {project && <div className="text-[10px] text-app-sub truncate">{project}</div>}
+                        <button
+                          type="button"
+                          onClick={() => toggle(k)}
+                          aria-expanded={isOpen}
+                          className="w-full p-0 m-0 text-left bg-transparent border-none cursor-pointer group"
+                        >
+                          <div className="flex items-baseline gap-2">
+                            <span className="shrink-0 w-3 text-[9px] text-app-sub" aria-hidden>
+                              {isOpen ? "▼" : "▶"}
+                            </span>
+                            <span className="flex-1 min-w-0 truncate text-[13px] text-app-text group-hover:underline" title={it.title}>
+                              {it.title}
+                              {it.count > 1 && <span className="ml-1 text-[11px] text-app-sub">×{it.count}</span>}
+                            </span>
+                            <span className="text-[12px] text-app-text tabular-nums w-[72px] text-right shrink-0">{fmt(it.minutes)}</span>
+                          </div>
+                          {project && <div className="pl-5 text-[10px] text-app-sub truncate">{project}</div>}
+                        </button>
                         <div className="mt-1 h-1.5 rounded-full bg-app-bg overflow-hidden" aria-hidden>
                           <div
                             className="h-full rounded-full"
@@ -478,6 +547,7 @@ function Section({
                             }}
                           />
                         </div>
+                        {isOpen && <ItemDetail days={detailOf(g.clientId, it)} kind={kind} />}
                       </li>
                     );
                   })}
@@ -501,5 +571,32 @@ function Section({
         </ul>
       )}
     </Card>
+  );
+}
+
+// 項目の明細：日付ごとの合計と、その日の時刻帯（時刻の無い手入力は「時刻なし」）
+function ItemDetail({ days, kind }: { days: DetailDay[]; kind: "plan" | "actual" }) {
+  if (days.length === 0) return null;
+  return (
+    <ul className="list-none m-0 mt-1.5 p-0 pl-5 flex flex-col gap-1 border-l-2 border-app-border ml-1">
+      {days.map((d) => {
+        const dow = dayOfWeek(d.date);
+        return (
+          <li key={d.date} className="pl-2">
+            <div className="flex items-baseline gap-2">
+              <span className={`shrink-0 text-[11px] font-bold tabular-nums ${dow === 0 ? "text-danger" : dow === 6 ? "text-[#2F6FDB]" : "text-app-text"}`}>
+                {Number(d.date.slice(5, 7))}/{Number(d.date.slice(8, 10))}（{WEEKDAY_NAMES[dow]}）
+              </span>
+              <span className="flex-1 min-w-0 text-[10.5px] text-app-sub tabular-nums leading-snug">
+                {d.spans
+                  .map((s) => (s.start ? `${s.start}–${s.end ?? (kind === "actual" ? "計測中" : "")}` : "時刻なし"))
+                  .join("、")}
+              </span>
+              <span className="shrink-0 text-[11px] text-app-text tabular-nums w-[72px] text-right">{fmt(d.minutes)}</span>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
